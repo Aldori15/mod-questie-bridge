@@ -11,6 +11,7 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "World.h"
+#include "WorldConfig.h"
 
 #include <bit>
 #include <cmath>

@@ -7,6 +7,7 @@
 #define QUESTIE_BRIDGE_MONEY_H
 
 #include "World.h"
+#include "WorldConfig.h"
 
 #include <bit>
 #include <cmath>

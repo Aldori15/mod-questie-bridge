@@ -69,11 +69,11 @@ inline std::optional<std::vector<std::string>> GetQuestReputationFactionRows()
 inline bool AppendQuestReputation(Player* player, std::vector<std::string> const& factionRows,
     std::vector<std::string>& rows)
 {
-    float const gain = sWorld->getRate(RATE_REPUTATION_GAIN);
-    float const lowLevel = sWorld->getRate(RATE_REPUTATION_LOWLEVEL_QUEST);
+    float const gain = sWorld->getFloatConfig(RATE_REPUTATION_GAIN);
+    float const lowLevel = sWorld->getFloatConfig(RATE_REPUTATION_LOWLEVEL_QUEST);
     int32 const aura = player->GetTotalAuraModifier(SPELL_AURA_MOD_REPUTATION_GAIN);
     float const recruitAFriend = player->GetsRecruitAFriendBonus(false)
-        ? 1.0f + sWorld->getRate(RATE_REPUTATION_RECRUIT_A_FRIEND_BONUS) : 1.0f;
+        ? 1.0f + sWorld->getFloatConfig(RATE_REPUTATION_RECRUIT_A_FRIEND_BONUS) : 1.0f;
     if (!ValidReputationMultiplier(gain) || !ValidReputationMultiplier(lowLevel)
         || !ValidReputationMultiplier(recruitAFriend) || aura < -10000 || aura > 10000)
         return false;

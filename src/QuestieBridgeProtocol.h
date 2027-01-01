@@ -17,7 +17,7 @@
 
 namespace QuestieBridge
 {
-constexpr std::uint32_t ProtocolVersion = 22;
+constexpr std::uint32_t ProtocolVersion = 23;
 // One-shot diagnostics use their own request number, independent of snapshot ACKs.
 struct QuestQuery
 {
@@ -71,12 +71,13 @@ struct WireCapability
 };
 
 // Permanent wire assignments; these are not configuration flags.
-constexpr std::array<WireCapability, 19> WireCapabilities = {{
+constexpr std::array<WireCapability, 20> WireCapabilities = {{
     {"EVENTS", 0}, {"VALUES", 1}, {"SCOURGE", 2}, {"QUELDANAS", 3},
     {"KALUAK", 4}, {"HEARTBEAT", 5}, {"QUESTPOOLS", 6}, {"WINTERGRASP", 7},
     {"ICC", 8}, {"RESETS", 9}, {"PHASES", 10}, {"PATROLS", 11},
     {"QUESTXP", 12}, {"QUESTREP", 13}, {"QUESTMONEY", 14},
-    {"QUESTDISABLES", 15}, {"QUESTGIVERS", 16}, {"QUESTGIVERTEMPLATES", 17}, {"QUESTCONDITIONS", 18}
+    {"QUESTDISABLES", 15}, {"QUESTGIVERS", 16}, {"QUESTGIVERTEMPLATES", 17}, {"QUESTCONDITIONS", 18},
+    {"QUESTMINLEVELS", 19}
 }};
 
 inline std::string EncodeCapabilityMask(CapabilityMask const& words)

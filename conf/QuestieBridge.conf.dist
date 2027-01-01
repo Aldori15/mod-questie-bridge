@@ -57,6 +57,10 @@ QuestieBridge.QuestgiverTemplates = 1
 # Experimental player-specific quest restrictions. Opt-in; disabled by default.
 QuestieBridge.QuestConditions = 0
 
+# Opt in on cores with a module overriding OnPlayerGetQuestMinLevel.
+# Check quest templates in batches per subscriber and send only changed minimums.
+QuestieBridge.QuestMinLevels = 0
+
 # Report Wintergrasp control/battle state and scripted attacker/defender quest gates.
 # Includes the eight attacking variants that inherit a defending pool selection.
 QuestieBridge.Wintergrasp = 1

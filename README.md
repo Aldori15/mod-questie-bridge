@@ -38,7 +38,7 @@ No SQL installation is required. Enable **Available Scourge Invasion Quests** or
 
 ## Configuration
 
-Feature switches default to `1` (enabled), except experimental `QuestConditions`, which defaults to `0`.
+Feature switches default to `1` (enabled), except `QuestConditions` and `QuestMinLevels` (both opt-in).
 Set an option to `0` to disable it, then run `.reload config`.
 
 | Option | Controls |
@@ -58,6 +58,7 @@ Set an option to `0` to disable it, then run `.reload config`.
 | `QuestieBridge.Resets` | Weekly/monthly reset timing |
 | `QuestieBridge.Phases` | Locations matching the player's story phase |
 | `QuestieBridge.Patrols` | Moving questgiver locations in the current zone |
+| `QuestieBridge.QuestMinLevels` | Apply per-character minimums from scaling modules. Scans in batches at login, on level/map/zone changes and every 30 seconds. |
 | `QuestieBridge.QuestXP` | Quest XP rates and active quest-XP bonuses |
 | `QuestieBridge.QuestReputation` | Quest reputation rates and active reputation bonuses |
 | `QuestieBridge.QuestMoney` | Ordinary and maximum-level bonus money rates |
@@ -74,6 +75,7 @@ Watch for repeated overruns or expired snapshots. Set logging back to `0` when d
 | Command | Shows |
 | --- | --- |
 | `/qserver` | Connection, versions, live state, and catalog reuse counts |
+| `/qserver levels` | Number of minimum level overrides. Use `/qserver quest <ID>` for one quest. |
 | `/qserver quest <quest ID>` | Disable status, local completion, live quest status, reward history and reset progress |
 | `/qserver conditions` | Player-specific condition restrictions, when enabled |
 | `/qserver giver <NPC ID>` | Global template restriction and unavailable observed spawn IDs |
@@ -128,21 +130,21 @@ Known rules are checked with player state. Newly conditioned quests are discover
 
 ## Protocol
 
-Protocol **22** requires a matching addon. `INFO~1` remains the independent version
+Protocol **23** requires a matching addon. `INFO~1` remains the independent version
 diagnostic handshake; a mismatch restores static addon behavior without downgrading.
 
 Snapshots retain `BEGIN` / `PART` / `END`, with compact capabilities in the same field:
 
 ```text
-WATCH~22~token~worldstateIds~knownCatalogIdOrDash
-BEGIN~22~token~sequence~mask~wireRowCount~partCount~catalogId~catalogRowsOrR
-PART~22~token~sequence~partIndex~row;row;...
-END~22~token~sequence
+WATCH~23~token~worldstateIds~knownCatalogIdOrDash
+BEGIN~23~token~sequence~mask~wireRowCount~partCount~catalogId~catalogRowsOrR
+PART~23~token~sequence~partIndex~row;row;...
+END~23~token~sequence
 ```
 
 The mask contains one to four uppercase, eight-digit hexadecimal 32-bit words,
 lowest capability range first, separated by `.`. Trailing zero words are omitted;
-the empty mask is `00000000`. All current capabilities together are `0007FFFF`.
+the empty mask is `00000000`. All current capabilities together are `000FFFFF`.
 These permanent wire bits are independent of the internal configuration flags:
 
 | Bit | Capability | Bit | Capability |
@@ -157,8 +159,9 @@ These permanent wire bits are independent of the internal configuration flags:
 | 7 | WINTERGRASP | 16 | QUESTGIVERS |
 | 8 | ICC | 17 | QUESTGIVERTEMPLATES |
 | | | 18 | QUESTCONDITIONS |
+| | | 19 | QUESTMINLEVELS |
 
-Bits 19–127 are unassigned and rejected when set. Each word is decoded separately to
+Bits 20–127 are unassigned and rejected when set. Each word is decoded separately to
 preserve Lua 5.1 numeric precision.
 
 Messages use addon prefix `QSTSVR` and a maximum 240-byte payload. Snapshot row data is packed
@@ -188,11 +191,13 @@ Pending snapshots may finish across live changes within their existing delivery 
 the next update samples the latest state. Catalog changes and config/template reloads
 invalidate pending work.
 
+`QUESTMINLEVELS` sends `P:MIN_COUNT:<quests>` and sorted `L:first-last=level,...` ranges for overrides only.
+
 `QUESTCONDITIONS` requires exactly one `P:QC_COUNT:<count>` row plus that many unique
 `C:<questId>` rows, limited to 512 quests. These are negative restrictions only; a zero count grants nothing.
 Catalog overflow or insufficient snapshot space omits the capability rather than sending a partial catalog.
 
-Heartbeats (`ALIVE~22~token~sequence~snapshotSequence`) renew only an already fresh, complete snapshot.
+Heartbeats (`ALIVE~23~token~sequence~snapshotSequence`) renew only an already fresh, complete snapshot.
 Patrol batches are sequenced separately; samples expire after five seconds and never renew quest-state freshness.
 `INFO~1` diagnoses versions without establishing or renewing availability state.
 

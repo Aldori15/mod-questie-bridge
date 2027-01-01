@@ -32,6 +32,7 @@
 #include "QuestieBridgeXP.h"
 #include "QuestieBridgeReputation.h"
 #include "QuestieBridgeMoney.h"
+#include "QuestieBridgeMinLevels.h"
 #include "QuestieBridgeStateCache.h"
 #include "QuestieBridgeProtocol.h"
 #include "QuestieBridgeConditions.h"
@@ -74,6 +75,7 @@ constexpr uint32 QuestDisables = 8192;
 constexpr uint32 Questgivers = 16384;
 constexpr uint32 QuestgiverTemplates = 32768;
 constexpr uint32 QuestConditions = 65536;
+constexpr uint32 QuestMinLevels = 131072;
 constexpr std::size_t PhaseMaxRows = QuestieBridge::PhaseMaxRows;
 std::atomic<uint32> Capabilities{Events | Values | Progress | Kaluak | QuestPools | Wintergrasp | ICC
     | Resets | Phases | Patrols | QuestXP | QuestReputation | QuestMoney
@@ -111,6 +113,7 @@ struct Subscriber
     std::string Previous;
     std::string KnownCatalog;
     std::optional<PendingSnapshot> Pending;
+    std::optional<QuestieBridge::QuestMinLevels> MinLevels;
 };
 
 std::mutex SubscriberMutex;
@@ -523,6 +526,8 @@ public:
                 caps |= QuestgiverTemplates;
             if (sConfigMgr->GetOption<bool>("QuestieBridge.QuestConditions", false))
                 caps |= QuestConditions;
+            if (sConfigMgr->GetOption<bool>("QuestieBridge.QuestMinLevels", false))
+                caps |= QuestMinLevels;
             if (sConfigMgr->GetOption<bool>("QuestieBridge.Wintergrasp", true))
                 caps |= Wintergrasp;
             if (sConfigMgr->GetOption<bool>("QuestieBridge.ICC", true))
@@ -599,6 +604,30 @@ public:
                     subscriber.Previous.clear();
                 }
                 subscriber.CommonRevision = 0;
+                subscriber.MinLevels.reset();
+            }
+        }
+        if (capabilities & QuestMinLevels)
+        {
+            // Recheck the shared ID list after template reloads, including same-size replacements.
+            if (dirty || now >= _nextLevelCatalog)
+            {
+                std::vector<uint32> ids;
+                ids.reserve(sObjectMgr->GetQuestTemplates().size());
+                for (auto const& [id, quest] : sObjectMgr->GetQuestTemplates())
+                    if (id && quest)
+                        ids.push_back(id);
+                std::sort(ids.begin(), ids.end());
+                if (ids != _levelIds)
+                {
+                    _levelIds = std::move(ids);
+                    for (auto& entry : Subscribers)
+                    {
+                        entry.second.MinLevels.reset();
+                        entry.second.CommonRevision = 0;
+                    }
+                }
+                _nextLevelCatalog = now + std::chrono::seconds(30);
             }
         }
         bool const eventsChanged = EventsChanged.exchange(false);
@@ -675,6 +704,24 @@ public:
             }
             if (subscriber.Pending)
                 continue;
+            if (capabilities & QuestMinLevels)
+            {
+                if (!subscriber.MinLevels)
+                    subscriber.MinLevels.emplace();
+                if (subscriber.MinLevels->Advance(now, budget.Deadline,
+                    {player->GetLevel(), player->GetMapId(), player->GetZoneId()}, _levelIds,
+                    [player](uint32 id) -> std::optional<uint32>
+                    {
+                        if (Quest const* quest = sObjectMgr->GetQuestTemplate(id))
+                        {
+                            uint32 const level = player->GetQuestMinLevel(quest);
+                            if (level != quest->GetMinLevel())
+                                return level;
+                        }
+                        return std::nullopt;
+                    }))
+                    subscriber.CommonRevision = 0;
+            }
             // Sample once when needed; core-owned pointers never leave this player update.
             std::optional<std::vector<Creature*>> visibleCreatures;
             auto getVisibleCreatures = [&]() -> std::vector<Creature*> const&
@@ -792,6 +839,8 @@ public:
                             return !quest || player->SatisfyQuestConditions(quest, false);
                         }, rows, playerCaps, sharedRows + (common.ReportResets ? 1 : 0));
                 }
+                if ((capabilities & QuestMinLevels) && subscriber.MinLevels)
+                    subscriber.MinLevels->Append(rows, playerCaps, sharedRows + (common.ReportResets ? 1 : 0));
                 std::string signature = _commonState.BuildPlayerSignature(playerCaps,
                     std::span<std::string const>(rows).subspan(common.LiveRows.size()));
                 bool const changed = signature != subscriber.Previous;
@@ -1092,6 +1141,8 @@ private:
     std::optional<QuestieBridge::SnapshotCatalog> _catalog;
     uint64 _catalogRevision = 0;
     std::optional<QuestieBridge::QuestConditionCache> _conditionCache;
+    std::vector<uint32> _levelIds;
+    Clock::time_point _nextLevelCatalog{};
     Clock::time_point _lastReport;
     ObjectGuid _cursor;
     std::chrono::milliseconds _maxWorkTime{2};

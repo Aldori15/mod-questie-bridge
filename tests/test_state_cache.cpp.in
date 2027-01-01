@@ -6,6 +6,7 @@
 // The .cpp.in suffix keeps this standalone main out of AC's recursive source collection.
 #include "QuestieBridgeStateCache.h"
 #include "QuestieBridgeProtocol.h"
+#include "QuestieBridgeMinLevels.h"
 #include "QuestieBridgeConditions.h"
 #include "QuestieBridgeDelivery.h"
 
@@ -21,13 +22,55 @@ using namespace std::chrono_literals;
 using QuestieBridge::CommonState;
 using QuestieBridge::CommonStateCache;
 using QuestieBridge::StateClock;
-constexpr std::uint32_t ExpectedProtocolVersion = 22;
+constexpr std::uint32_t ExpectedProtocolVersion = 23;
 std::string const Protocol = std::to_string(ExpectedProtocolVersion);
 
 void Require(bool condition, char const* message)
 {
     if (!condition)
         throw std::runtime_error(message);
+}
+
+void TestMinLevels()
+{
+    using Levels = QuestieBridge::QuestMinLevels;
+    Levels levels;
+    auto const now = StateClock::now();
+    auto const deadline = StateClock::time_point::max();
+    std::vector<std::uint32_t> ids;
+    for (unsigned i = 1; i <= 520; ++i)
+        ids.push_back(i);
+    auto lookup = [](unsigned id) -> std::optional<unsigned>
+    {
+        if (id == 2)
+            return std::nullopt;
+        return id < 4 ? 0U : 20U;
+    };
+    std::vector<std::string> rows;
+    std::string caps;
+    Levels::Context context{10, 0, 12};
+    Require(!levels.Advance(now, now, context, ids, lookup), "honor expired budget");
+    Require(!levels.Advance(now, deadline, context, ids, lookup), "slice scan");
+    levels.Append(rows, caps, 0);
+    Require(rows.empty() && caps.empty(), "no partial overrides");
+    Require(levels.Advance(now, deadline, context, ids, lookup), "completed scan");
+    levels.Append(rows, caps, 4095);
+    Require(rows.empty() && caps.empty(), "overflow omits entire capability");
+    levels.Append(rows, caps, 0);
+    Require(caps == "QUESTMINLEVELS" && rows == std::vector<std::string>{"L:1-1=0,3-3=0,4-520=20", "P:MIN_COUNT:519"},
+        "exact ranges preserve gaps, zero and final entry");
+    Require(!levels.Advance(now + 2s, deadline, context, ids, lookup), "unchanged context uses cached results");
+    context.Level = 11;
+    Require(levels.Advance(now + 3s, deadline, context, ids, lookup), "level change invalidates prior override");
+    rows.clear();
+    caps.clear();
+    levels.Append(rows, caps, 0);
+    Require(rows.empty(), "previous context cannot leak into a new scan");
+    Require(levels.Advance(now + 4s, deadline, context, ids, lookup), "publish new context");
+    auto invalid = [](unsigned) { return std::optional<unsigned>(256); };
+    Require(levels.Advance(now + 35s, deadline, context, ids, invalid), "invalid refresh drops stale overrides");
+    levels.Append(rows, caps, 0);
+    Require(rows.empty(), "invalid level falls back to static data");
 }
 
 void TestQuestDiagnostics()
@@ -334,10 +377,10 @@ void TestQuestConditions()
 
 void TestWireCapabilities()
 {
-    std::array<std::string_view, 19> const names = {{
+    std::array<std::string_view, 20> const names = {{
         "EVENTS", "VALUES", "SCOURGE", "QUELDANAS", "KALUAK", "HEARTBEAT",
         "QUESTPOOLS", "WINTERGRASP", "ICC", "RESETS", "PHASES", "PATROLS",
-        "QUESTXP", "QUESTREP", "QUESTMONEY", "QUESTDISABLES", "QUESTGIVERS", "QUESTGIVERTEMPLATES", "QUESTCONDITIONS"
+        "QUESTXP", "QUESTREP", "QUESTMONEY", "QUESTDISABLES", "QUESTGIVERS", "QUESTGIVERTEMPLATES", "QUESTCONDITIONS", "QUESTMINLEVELS"
     }};
     std::string all;
     for (std::size_t index = 0; index < names.size(); ++index)
@@ -350,7 +393,7 @@ void TestWireCapabilities()
             all += ',';
         all += names[index];
     }
-    Require(QuestieBridge::EncodeCapabilities(all) == "0007FFFF", "all wire capabilities fit one word");
+    Require(QuestieBridge::EncodeCapabilities(all) == "000FFFFF", "all wire capabilities fit one word");
     Require(QuestieBridge::EncodeCapabilities("HEARTBEAT,EVENTS") == "00000021", "name order is irrelevant");
     Require(QuestieBridge::EncodeCapabilities("") == "00000000", "empty capability set has one zero word");
     for (auto invalid : {"UNKNOWN", "EVENTS,EVENTS", ",EVENTS", "EVENTS,", "EVENTS,,HEARTBEAT"})
@@ -379,7 +422,7 @@ void TestSnapshotEncoding()
     Require(full && full->size() == 1026, "maximum rows and parts form one complete batch");
     std::string const emptyCatalogId(64, '0');
     Require(QuestieBridge::ProtocolVersion == ExpectedProtocolVersion, "bridge protocol matches the fixture contract");
-    Require(full->front() == "BEGIN~" + Protocol + "~" + token + "~9007199254740991~0007FFFF~4096~1024~" + emptyCatalogId + "~0",
+    Require(full->front() == "BEGIN~" + Protocol + "~" + token + "~9007199254740991~000FFFFF~4096~1024~" + emptyCatalogId + "~0",
         "maximum BEGIN carries compact capabilities and catalog metadata");
     Require(full->front().size() == 142 + Protocol.size(), "maximum current BEGIN size tracks the protocol digits");
     std::string const futureBegin = "BEGIN~" + Protocol + "~" + token + "~9007199254740991~"
@@ -1315,7 +1358,8 @@ int main()
         TestCatalogWireReduction();
         TestQuestConditions();
         TestQuestDiagnostics();
-        std::cout << "Common state cache, conditions, delivery and protocol: 21 regression groups passed\n";
+        TestMinLevels();
+        std::cout << "Common state cache, conditions, delivery and protocol: 22 regression groups passed\n";
         return 0;
     }
     catch (std::exception const& error)

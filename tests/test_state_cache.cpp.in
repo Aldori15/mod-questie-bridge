@@ -30,6 +30,47 @@ void Require(bool condition, char const* message)
         throw std::runtime_error(message);
 }
 
+void TestQuestDiagnostics()
+{
+    auto const query = QuestieBridge::ParseQuestQuery("7~4294967295");
+    Require(query && query->Request == 7 && query->QuestId == 4294967295U, "quest query preserves IDs");
+    for (auto body : {"", "~1", "1", "1~", "0~1", "1~0", "1~01", "1~-1", "1~1~2", "1~1x", "1~4294967296"})
+        Require(!QuestieBridge::ParseQuestQuery(body), "invalid query body");
+
+    struct Quest
+    {
+        char Mode;
+        bool IsDFQuest() const { return Mode == 'F'; }
+        bool IsDaily() const { return Mode == 'D' || IsDFQuest(); }
+        bool IsWeekly() const { return Mode == 'W'; }
+        bool IsMonthly() const { return Mode == 'M'; }
+        bool IsSeasonal() const { return Mode == 'S'; }
+        bool IsRepeatable() const { return Mode == 'R'; }
+        unsigned GetQuestId() const { return 13834; }
+    } quest{'N'};
+    struct Player
+    {
+        bool Done;
+        bool IsDailyQuestDone(unsigned id) const { return id == 13834 && Done; }
+        bool SatisfyQuestDay(Quest const* q, bool msg) const { return q->IsDFQuest() && !msg && !Done; }
+        bool SatisfyQuestWeek(Quest const*, bool) const { return !Done; }
+        bool SatisfyQuestMonth(Quest const*, bool) const { return !Done; }
+        bool SatisfyQuestSeasonal(Quest const*, bool) const { return !Done; }
+    } player{false};
+    for (char mode : {'N', 'R', 'D', 'F', 'W', 'M', 'S'})
+    {
+        quest.Mode = mode;
+        for (bool done : {false, true})
+        {
+            player.Done = done;
+            std::string expected(1, mode == 'F' ? 'D' : mode);
+            if (mode != 'N' && mode != 'R')
+                expected += done ? "1" : "0";
+            Require(QuestieBridge::QuestResetState(&player, &quest) == expected, "quest reset scope and completion");
+        }
+    }
+}
+
 void TestQuestConditions()
 {
     struct Condition
@@ -1273,7 +1314,8 @@ int main()
         TestSnapshotCatalogs();
         TestCatalogWireReduction();
         TestQuestConditions();
-        std::cout << "Common state cache, conditions, delivery and protocol: 20 regression groups passed\n";
+        TestQuestDiagnostics();
+        std::cout << "Common state cache, conditions, delivery and protocol: 21 regression groups passed\n";
         return 0;
     }
     catch (std::exception const& error)

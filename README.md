@@ -74,7 +74,7 @@ Watch for repeated overruns or expired snapshots. Set logging back to `0` when d
 | Command | Shows |
 | --- | --- |
 | `/qserver` | Connection, versions, live state, and catalog reuse counts |
-| `/qserver quest <quest ID>` | Whether a quest is explicitly disabled on the server |
+| `/qserver quest <quest ID>` | Disable status, local completion, live quest status, reward history and reset progress |
 | `/qserver conditions` | Player-specific condition restrictions, when enabled |
 | `/qserver giver <NPC ID>` | Global template restriction and unavailable observed spawn IDs |
 | `/qserver pool <pool ID>` | Selected quests in a pool; for example, `5678` for raid weeklies |

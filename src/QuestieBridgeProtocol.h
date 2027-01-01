@@ -7,6 +7,7 @@
 #define QUESTIE_BRIDGE_PROTOCOL_H
 
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -17,6 +18,50 @@
 namespace QuestieBridge
 {
 constexpr std::uint32_t ProtocolVersion = 22;
+// One-shot diagnostics use their own request number, independent of snapshot ACKs.
+struct QuestQuery
+{
+    std::uint32_t Request;
+    std::uint32_t QuestId;
+};
+
+inline std::optional<QuestQuery> ParseQuestQuery(std::string_view body)
+{
+    auto const separator = body.find('~');
+    if (separator == std::string_view::npos)
+        return std::nullopt;
+    auto parse = [](std::string_view field, std::uint32_t& value)
+    {
+        if (field.empty() || field.front() == '0')
+            return false;
+        auto const end = field.data() + field.size();
+        auto const result = std::from_chars(field.data(), end, value);
+        return result.ec == std::errc() && result.ptr == end;
+    };
+    QuestQuery query{};
+    if (!parse(body.substr(0, separator), query.Request) || !parse(body.substr(separator + 1), query.QuestId))
+        return std::nullopt;
+    return query;
+}
+
+template <typename Player, typename Quest>
+std::string QuestResetState(Player* player, Quest const* quest)
+{
+    // Match RewardQuest's ordering. SatisfyQuestDay also checks the daily
+    // limit for ordinary quests, so only use it for the separate DF list.
+    if (quest->IsDFQuest())
+        return player->SatisfyQuestDay(quest, false) ? "D0" : "D1";
+    if (quest->IsDaily())
+        return player->IsDailyQuestDone(quest->GetQuestId()) ? "D1" : "D0";
+    if (quest->IsWeekly())
+        return player->SatisfyQuestWeek(quest, false) ? "W0" : "W1";
+    if (quest->IsMonthly())
+        return player->SatisfyQuestMonth(quest, false) ? "M0" : "M1";
+    if (quest->IsSeasonal())
+        return player->SatisfyQuestSeasonal(quest, false) ? "S0" : "S1";
+    return quest->IsRepeatable() ? "R" : "N";
+}
+
 using CapabilityMask = std::array<std::uint32_t, 4>;
 
 struct WireCapability

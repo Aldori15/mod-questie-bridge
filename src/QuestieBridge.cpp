@@ -95,6 +95,7 @@ struct Subscriber
     std::string Token;
     std::vector<uint32> WorldStates;
     Clock::time_point LastRequest;
+    Clock::time_point NextQuestQuery{};
     Clock::time_point LastSend;
     Clock::time_point LastStateCheck;
     Clock::time_point LastPatrolCheck;
@@ -313,6 +314,32 @@ void SendInfo(Player* player, std::string const& token, char const* status)
     // report the expected version. It never carries or renews quest availability.
     Send(player, "INFO~1~" + token + '~' + std::to_string(ProtocolVersion) + '~' + ModuleVersion
         + '~' + revision + '~' + status);
+}
+
+void SendQuestStatus(Player* player, std::string const& token, QuestieBridge::QuestQuery query)
+{
+    std::string reply = "QUEST~" + std::to_string(ProtocolVersion) + '~' + token + '~'
+        + std::to_string(query.Request) + '~' + std::to_string(query.QuestId) + '~';
+    Quest const* quest = sObjectMgr->GetQuestTemplate(query.QuestId);
+    if (!quest)
+    {
+        Send(player, reply + "MISSING");
+        return;
+    }
+
+    // IsQuestRewarded reads the reward history even for repeatable quests.
+    // GetQuestStatus describes the current attempt, including unclaimed rewards.
+    switch (player->GetQuestStatus(query.QuestId))
+    {
+        case QUEST_STATUS_NONE:       reply += "NONE"; break;
+        case QUEST_STATUS_INCOMPLETE: reply += "ACTIVE"; break;
+        case QUEST_STATUS_COMPLETE:   reply += "COMPLETE"; break;
+        case QUEST_STATUS_FAILED:     reply += "FAILED"; break;
+        case QUEST_STATUS_REWARDED:   reply += "REWARDED"; break;
+        default:                      reply += "UNKNOWN"; break;
+    }
+    reply += player->IsQuestRewarded(query.QuestId) ? "~1~" : "~0~";
+    Send(player, reply + QuestieBridge::QuestResetState(player, quest));
 }
 
 std::string BuildHeartbeat(Subscriber& subscriber)
@@ -1117,6 +1144,26 @@ public:
         std::vector<uint32> ids;
         std::string catalog;
         std::string const payload = message.substr(sizeof(Envelope) - 1);
+        if (payload.starts_with("QUEST~"))
+        {
+            if (!ParseHeader(payload, "QUEST~", requestedProtocol, token, body) || requestedProtocol != ProtocolVersion)
+                return false;
+            auto const query = QuestieBridge::ParseQuestQuery(std::string_view(payload).substr(body));
+            if (!query)
+                return false;
+            {
+                // Independent throttle: a diagnostic must never delay a WATCH or renew a subscription.
+                auto guard = LockSubscribers(RequestWait);
+                auto const found = Subscribers.find(player->GetGUID());
+                auto const now = Clock::now();
+                if (!Capabilities.load() || found == Subscribers.end() || found->second.Token != token
+                    || now - found->second.LastRequest > std::chrono::seconds(45) || now < found->second.NextQuestQuery)
+                    return false;
+                found->second.NextQuestQuery = now + std::chrono::milliseconds(500);
+            }
+            SendQuestStatus(player, token, *query);
+            return false;
+        }
         bool const renewal = payload.compare(0, 4, "ACK~") == 0;
         if (!ParseHeader(payload, renewal ? "ACK~" : "WATCH~", requestedProtocol, token, body))
             return false;

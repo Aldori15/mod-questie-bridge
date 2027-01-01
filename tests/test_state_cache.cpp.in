@@ -10,6 +10,7 @@
 #include "QuestieBridgeDelivery.h"
 
 #include <iostream>
+#include <list>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -54,7 +55,7 @@ void TestQuestConditions()
     auto conditions = [&](std::uint32_t id) { ++lookups; return lists[id]; };
     auto refs = [&](std::uint32_t id) { return references[id]; };
     auto index = QuestieBridge::BuildQuestConditionIndex(quests, conditions, refs);
-    Require(index && index->Quests == 4 && index->Groups.size() == 3, "identical complete expressions share evaluation");
+    Require(index && index->Rows.size() == 4 && index->Representatives.size() == 3, "identical complete expressions share evaluation");
     auto append = [&](std::set<std::uint32_t> const& rewarded)
     {
         std::vector<std::string> rows;
@@ -121,13 +122,13 @@ void TestQuestConditions()
     Require(!signature(List(QuestieBridge::QuestConditionsMaxNodes + 1, &component)), "expanded node budget is bounded");
     lists[8985] = {&unknown};
     auto const reloaded = QuestieBridge::BuildQuestConditionIndex(quests, conditions, refs);
-    Require(reloaded && reloaded->Quests == 3, "reload removes newly contextual expressions from authority");
-    Require(index->Quests == 4, "index owns values rather than core Condition pointers");
+    Require(reloaded && reloaded->Rows.size() == 3, "reload removes newly contextual expressions from authority");
+    Require(index->Rows.size() == 4, "index owns values rather than core Condition pointers");
 
     QuestieBridge::QuestConditionIndex maximum;
     for (std::uint32_t id = 1; id <= QuestieBridge::QuestConditionsMaxQuests; ++id)
-        maximum.Groups["same"].push_back(id);
-    maximum.Quests = QuestieBridge::QuestConditionsMaxQuests;
+        maximum.Rows.push_back({0, "C:" + std::to_string(id)});
+    maximum.Representatives.push_back(1);
     std::vector<std::string> rows;
     std::string caps;
     Require(QuestieBridge::AppendQuestConditions(maximum, [](auto) { return false; }, rows, caps, 0),
@@ -160,8 +161,10 @@ void TestQuestConditions()
     Require(!QuestieBridge::BuildQuestConditionIndex(quests, conditions, refs), "oversized supported index fails closed");
     QuestieBridge::QuestConditionIndex distinct;
     for (std::uint32_t id = 1; id <= QuestieBridge::QuestConditionsMaxQuests; ++id)
-        distinct.Groups[std::to_string(id)] = {id};
-    distinct.Quests = QuestieBridge::QuestConditionsMaxQuests;
+    {
+        distinct.Rows.push_back({distinct.Representatives.size(), "C:" + std::to_string(id)});
+        distinct.Representatives.push_back(id);
+    }
     std::size_t distinctEvaluations = 0;
     for (int player = 0; player < 500; ++player)
     {
@@ -194,24 +197,97 @@ void TestQuestConditions()
     for (int update = 0; update < 1000; ++update)
     {
         auto const current = QuestieBridge::BuildQuestConditionIndex(candidates, currentConditions, refs);
-        Require(current && current->Quests == 1, "each pass classifies only the current candidate expressions");
+        Require(current && current->Rows.size() == 1, "each pass classifies only the current candidate expressions");
     }
     Require(candidateLookups == 2000, "1000 classification passes inspect two candidates, not 1000 quest templates");
     auto const beforeReload = QuestieBridge::BuildQuestConditionIndex(candidates, currentConditions, refs);
+    QuestieBridge::QuestConditionCache cache;
+    auto const start = StateClock::time_point{};
+    Require(cache.DiscoveryDue(start), "first subscription scans immediately");
+    cache.SetCandidates(start, candidates);
+    Require(cache.Refresh(currentConditions, refs) && cache.Get()->Rows.size() == 1, "initial classification");
+    Require(!cache.DiscoveryDue(start + 8999ms) && cache.DiscoveryDue(start + 9s), "first rescan is staggered");
+    int scans = 0;
+    for (int tick = 0; tick < 1000; ++tick)
+    {
+        auto const now = start + tick * 100ms;
+        if (cache.DiscoveryDue(now))
+        {
+            cache.SetCandidates(now, candidates);
+            ++scans;
+        }
+        Require(!cache.Refresh(currentConditions, refs), "identical candidate scans reuse the index");
+    }
+    Require(scans == 10 && !cache.DiscoveryDue(start + 100s), "ten steady scans per 100 seconds");
     loaded[100] = {&contextual};
     safe.reset();
+    Require(cache.Refresh(currentConditions, refs) && cache.Get()->Rows.empty(), "cached safe row became contextual");
     auto current = QuestieBridge::BuildQuestConditionIndex(candidates, currentConditions, refs);
-    Require(current && !current->Quests && beforeReload && beforeReload->Quests == 1,
+    Require(current && current->Rows.empty() && beforeReload && beforeReload->Rows.size() == 1,
         "reload reclassifies newly unsafe conditions without retaining condition pointers");
     loaded[100].clear();
     loaded[300] = {&progression};
     current = QuestieBridge::BuildQuestConditionIndex(candidates, currentConditions, refs);
-    Require(current && !current->Quests, "removed conditions drop authority before candidate rediscovery");
+    Require(current && current->Rows.empty(), "removed conditions drop authority before candidate rediscovery");
     candidates = QuestieBridge::FindQuestConditionCandidates(catalog, currentConditions);
     current = QuestieBridge::BuildQuestConditionIndex(candidates, currentConditions, refs);
     Require(candidates.size() == 2 && !candidates.contains(100) && candidates.contains(300)
-        && current && current->Quests == 1 && current->Groups.begin()->second == std::vector<std::uint32_t>{300},
+        && current && current->Rows.size() == 1 && current->Representatives == std::vector<std::uint32_t>{300},
         "rediscovery finds added condition-bearing quests and removes empty entries");
+    cache.SetCandidates(start + 109s, candidates);
+    Require(cache.Refresh(currentConditions, refs) && cache.Get()->Rows.front().Text == "C:300",
+        "same-sized replacement candidate set invalidates the index");
+    loaded[200] = {&reference};
+    references[1] = {&component};
+    Require(cache.Refresh(currentConditions, refs) && cache.Get()->Rows.size() == 2, "unsupported becomes supported");
+    reference.ReferenceId = 2;
+    references[2] = {&component};
+    Require(cache.Refresh(currentConditions, refs) && !cache.Refresh(currentConditions, refs), "reference change");
+    references[2] = {&contextual};
+    Require(cache.Refresh(currentConditions, refs) && cache.Get()->Rows.size() == 1, "nested reload reclassified");
+    loaded[200] = {&progression};
+    Require(cache.Refresh(currentConditions, refs) && cache.Get()->Representatives.size() == 1, "merged groups");
+    Condition other = progression;
+    loaded[300] = {&other};
+    Require(!cache.Refresh(currentConditions, refs), "equivalent replacement pointer reuses group");
+    other.NegativeCondition = true;
+    Require(cache.Refresh(currentConditions, refs) && cache.Get()->Representatives.size() == 2, "split groups");
+    for (int player = 0; player < 1000; ++player)
+    {
+        rows.clear();
+        caps.clear();
+        auto const allowed = player % 2 ? 200U : 300U;
+        QuestieBridge::AppendQuestConditions(*cache.Get(), [allowed](auto id) { return id == allowed; }, rows, caps, 0);
+        Require(rows.size() == 2 && rows[1] == (player % 2 ? "C:300" : "C:200"), "player-specific blocks stay isolated");
+    }
+    loaded[300].assign(QuestieBridge::QuestConditionsMaxNodes + 1, &other);
+    Require(cache.Refresh(currentConditions, refs) && cache.Get()->Rows.size() == 1
+        && !cache.Refresh(currentConditions, refs), "oversized lists remain unsupported without constant rebuilds");
+    loaded[300].resize(1);
+    Require(cache.Refresh(currentConditions, refs) && cache.Get()->Rows.size() == 2, "shortened list becomes supported");
+    cache.SetCandidates(start + 119s, {});
+    Require(cache.Refresh(currentConditions, refs) && cache.Get()->Rows.empty(), "empty discovery clears restrictions");
+    // Compare the old per-update build with warm validation. Mimic ConditionMgr's by-value list.
+    QuestieBridge::QuestConditionCache::Candidates sample;
+    for (std::uint32_t id = 1; id <= 200; ++id)
+        sample.emplace(id, true);
+    auto lookup = [&](std::uint32_t id) { return std::list<Condition const*>{id % 2 ? &component : &progression}; };
+    auto noRefs = [](std::uint32_t) { return std::list<Condition const*>{}; };
+    cache.SetCandidates(start + 129s, sample);
+    Require(cache.Refresh(lookup, noRefs) && cache.Get()->Rows.size() == sample.size(), "benchmark setup");
+    auto const startBuild = StateClock::now();
+    for (int tick = 0; tick < 1000; ++tick)
+    {
+        auto const rebuilt = QuestieBridge::BuildQuestConditionIndex(sample, lookup, noRefs);
+        Require(rebuilt && rebuilt->Representatives.size() == 2, "benchmark shared classification");
+    }
+    auto const startValidation = StateClock::now();
+    for (int tick = 0; tick < 1000; ++tick)
+        Require(!cache.Refresh(lookup, noRefs), "warm validation requires no rebuilds");
+    auto const endValidation = StateClock::now();
+    std::cout << "200 candidate quests x 1000 updates, build vs warm validation (us): "
+        << std::chrono::duration_cast<std::chrono::microseconds>(startValidation - startBuild).count() << " vs "
+        << std::chrono::duration_cast<std::chrono::microseconds>(endValidation - startValidation).count() << "\n";
     std::cout << "Condition discovery: 1000 templates once; 1000 subsequent passes, 2000 candidate lookups\n";
 }
 
@@ -846,6 +922,56 @@ void TestSubscriberScheduling()
         "empty subscriber list remains idle");
 }
 
+void TestUpdateBudget()
+{
+    using QuestieBridge::UpdateBudget;
+    StateClock::time_point const start{};
+    UpdateBudget budget{start + 2ms, 128};
+    auto now = start + 800us; // lock wait and shared/catalog work
+    std::vector<std::string> packets;
+    for (unsigned i = 0; i < 100; ++i)
+        packets.push_back(std::to_string(i));
+
+    QuestieBridge::SnapshotDelivery delivery(packets, start);
+    std::vector<std::string> received;
+    auto send = [&](std::string const& packet)
+    {
+        received.push_back(packet);
+        now += 50us;
+    };
+    auto dispatch = [&](std::size_t& allowance, StateClock::time_point deadline)
+    {
+        allowance -= delivery.DispatchUntil(allowance, deadline, send, [&] { return now; });
+    };
+
+    budget.ServeBacklog(now, [&](std::size_t& allowance, StateClock::time_point deadline)
+    {
+        Require(allowance == 64 && deadline == start + 1400us, "reserve half of remaining work for players");
+        dispatch(allowance, deadline);
+    });
+    Require(received.size() == 16 && budget.Messages == 112, "stop at a batch boundary and return unused capacity");
+    Require(now < budget.Deadline, "player work still has time after the early pass");
+    budget.Messages -= 3; // heartbeat and patrol traffic
+    now += 400us;
+    dispatch(budget.Messages, budget.Deadline);
+    Require(received.size() == 16 && budget.Messages == 109, "no late delivery after player work consumes the budget");
+    budget.ServeBacklog(now, [](auto&, auto) { Require(false, "exhausted updates must defer the queue"); });
+
+    UpdateBudget next{start + 110ms, 128};
+    now = start + 100ms;
+    next.ServeBacklog(now, dispatch);
+    Require(next.Messages == 64 && delivery.Remaining() == 20, "message cap preserves half for player traffic");
+    dispatch(next.Messages, next.Deadline);
+    Require(received == packets && delivery.Complete() && next.Messages == 44,
+        "resume without duplicates or gaps across deadlines and passes");
+
+    QuestieBridge::SnapshotDelivery slow(packets, start);
+    now = start;
+    Require(slow.DispatchUntil(3, start + 1ms, send, [&] { return now; }) == 3,
+        "a small message allowance never rounds up to a full batch");
+    Require(!slow.CanContinue(start + 4s, "same", "same"), "deferral does not extend snapshot lifetime");
+}
+
 void TestSnapshotDelivery()
 {
     auto const start = StateClock::time_point{};
@@ -931,7 +1057,12 @@ void TestQuestgiverCatalog()
 {
     CommonStateCache cache;
     CommonState source{"HEARTBEAT", {}, std::nullopt, false};
-    source.StarterEntries = {823, 824};
+    std::multimap<std::uint32_t, std::uint32_t> starters{{824, 7}, {823, 2}, {823, 5}};
+    source.StarterEntries = QuestieBridge::MergeCreatureEntries(starters, {821, 821, 824});
+    Require(source.StarterEntries == QuestieBridge::CreatureEntries{821, 823, 824}, "sorted unique pooled and ordinary starters");
+    std::multimap<std::uint32_t, std::uint32_t> involved{{825, 1}, {825, 3}, {823, 4}};
+    source.PatrolEntries = QuestieBridge::MergeCreatureEntries(involved, source.StarterEntries);
+    Require(source.PatrolEntries == QuestieBridge::CreatureEntries{821, 823, 824, 825}, "patrols also include turn-in NPCs");
     source.RestrictedGiverTemplates = {823};
     source.GiverTemplateRows = {"P:QGT_COUNT:1", "N:823"};
     int builds = 0;
@@ -1131,6 +1262,7 @@ int main()
         TestLiveDeliveryCoalescing();
         TestAckRenewals();
         TestSubscriberScheduling();
+        TestUpdateBudget();
         TestSnapshotDelivery();
         TestResetAndIdleWork();
         TestQuestgiverCatalog();
@@ -1141,7 +1273,7 @@ int main()
         TestSnapshotCatalogs();
         TestCatalogWireReduction();
         TestQuestConditions();
-        std::cout << "Common state cache, conditions, delivery and protocol: 19 regression groups passed\n";
+        std::cout << "Common state cache, conditions, delivery and protocol: 20 regression groups passed\n";
         return 0;
     }
     catch (std::exception const& error)

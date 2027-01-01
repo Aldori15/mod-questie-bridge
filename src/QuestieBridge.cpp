@@ -123,7 +123,10 @@ void CancelSnapshot(ObjectGuid guid, Subscriber& subscriber)
     if (subscriber.Pending)
         PendingMessages -= subscriber.Pending->Delivery.Remaining();
     subscriber.Pending.reset();
-    std::erase(PendingSnapshots, guid);
+    if (!PendingSnapshots.empty() && PendingSnapshots.front() == guid)
+        PendingSnapshots.pop_front();
+    else
+        std::erase(PendingSnapshots, guid);
 }
 
 struct Timing
@@ -153,12 +156,35 @@ private:
     Clock::time_point _start;
 };
 
+// Only contended acquisitions need a timer. The counters are always accessed
+// under SubscriberMutex, including the timer's destructor after lock() returns.
+std::atomic<bool> MeasureLockWait{false};
+Timing UpdateWait;
+Timing RequestWait;
+
+std::unique_lock<std::mutex> LockSubscribers(Timing& wait)
+{
+    std::unique_lock<std::mutex> lock(SubscriberMutex, std::defer_lock);
+    if (!MeasureLockWait.load(std::memory_order_relaxed))
+        lock.lock();
+    else if (!lock.try_lock())
+    {
+        Measure measure(&wait);
+        lock.lock();
+    }
+
+    return lock;
+}
+
 struct Performance
 {
     Timing Updates;
     Timing Common;
     Timing Players;
     Timing Conditions;
+    Timing Discovery;
+    Timing Classification;
+    uint64 Rebuilds = 0;
     Timing Sampling;
     Timing PatrolChecks;
     Timing Encoding;
@@ -172,6 +198,11 @@ struct Performance
     uint64 Patrols = 0;
     uint64 Deferred = 0;
     uint64 Cancelled = 0;
+    uint64 Expired = 0;
+    uint64 Overruns = 0;
+    uint64 PlayerDeferrals = 0;
+    uint64 DeliveryDeferrals = 0;
+    std::size_t PeakPending = 0;
 };
 
 std::vector<std::string> GetQuestPoolRows(std::vector<std::string>& selections)
@@ -410,17 +441,16 @@ QuestieBridge::CommonState BuildCommonState(uint32 capabilities)
     common.LiveRows = std::move(liveRows);
     if (capabilities & (Questgivers | QuestgiverTemplates | Patrols))
     {
-        for (auto const& relation : *sObjectMgr->GetCreatureQuestRelationMap())
-            common.StarterEntries.insert(relation.first);
+        QuestieBridge::CreatureEntries pooled;
+        pooled.reserve(sPoolMgr->mQuestCreatureRelation.size());
         for (auto const& relation : sPoolMgr->mQuestCreatureRelation)
-            common.StarterEntries.insert(relation.second);
+            pooled.push_back(relation.second);
+        std::sort(pooled.begin(), pooled.end());
+        common.StarterEntries = QuestieBridge::MergeCreatureEntries(*sObjectMgr->GetCreatureQuestRelationMap(), pooled);
     }
     if (capabilities & Patrols)
-    {
-        common.PatrolEntries = common.StarterEntries;
-        for (auto const& relation : *sObjectMgr->GetCreatureQuestInvolvedRelationMap())
-            common.PatrolEntries.insert(relation.first);
-    }
+        common.PatrolEntries = QuestieBridge::MergeCreatureEntries(*sObjectMgr->GetCreatureQuestInvolvedRelationMap(),
+            common.StarterEntries);
     if (capabilities & QuestgiverTemplates)
     {
         for (uint32 entry : common.StarterEntries)
@@ -491,6 +521,12 @@ public:
         _maxMessages = std::clamp(
             sConfigMgr->GetOption<uint32>("QuestieBridge.MaxMessagesPerUpdate", 256), 128U, 4096U);
         _diagnostics = sConfigMgr->GetOption<bool>("QuestieBridge.PerformanceLogging", false);
+        {
+            std::lock_guard<std::mutex> guard(SubscriberMutex);
+            MeasureLockWait.store(_diagnostics, std::memory_order_relaxed);
+            UpdateWait = {};
+            RequestWait = {};
+        }
         _performance = {};
         _lastReport = Clock::now();
         Dirty.store(true);
@@ -504,7 +540,9 @@ public:
             return;
         _elapsed %= 100;
         // Read core state and resolve players on the world thread, after event transitions finish.
-        std::lock_guard<std::mutex> guard(SubscriberMutex);
+        auto const started = Clock::now();
+        QuestieBridge::UpdateBudget budget{started + _maxWorkTime, _maxMessages};
+        auto guard = LockSubscribers(UpdateWait);
         uint32 const capabilities = Capabilities.load();
         if (!capabilities)
         {
@@ -512,20 +550,20 @@ public:
             PendingSnapshots.clear();
             PendingMessages = 0;
             _commonState.Reset();
-            _conditionCandidates.reset();
+            _conditionCache.reset();
             return;
         }
         auto const now = Clock::now();
         if (Subscribers.empty())
         {
             _commonState.Reset();
-            _conditionCandidates.reset();
+            _conditionCache.reset();
             return;
         }
         bool const dirty = Dirty.exchange(false);
         if (dirty)
         {
-            _conditionCandidates.reset();
+            _conditionCache.reset();
             for (auto& [guid, subscriber] : Subscribers)
             {
                 if (subscriber.Pending)
@@ -564,15 +602,39 @@ public:
             _catalogRevision = _commonState.GetCatalogRevision();
         }
         if (!_catalog)
-            return;
-        auto const reservedMessages = PendingSnapshots.empty() ? 0 : _maxMessages / 2;
-        std::size_t messages = _maxMessages - reservedMessages;
-        std::optional<QuestieBridge::QuestConditionIndex> conditions;
-        bool conditionsBuilt = false;
-        auto const deadline = Clock::now() + _maxWorkTime;
-        auto remaining = std::min<std::size_t>(_maxSubscribers, Subscribers.size());
-        while (remaining && messages && !Subscribers.empty() && Clock::now() < deadline)
         {
+            ReportPerformance(started, budget.Deadline);
+            return;
+        }
+
+        if (!PendingSnapshots.empty() && !_playersFirst)
+            budget.ServeBacklog(Clock::now(), [this](std::size_t& allowance, Clock::time_point deadline)
+            {
+                DispatchSnapshots(allowance, deadline);
+            });
+
+        auto& messages = budget.Messages;
+        auto available = [](uint32 id)
+        {
+            return sConditionMgr->GetConditionsForNotGroupedEntry(CONDITION_SOURCE_TYPE_QUEST_AVAILABLE, id);
+        };
+        // Finish each scan in one world update so a reload cannot split it.
+        if ((capabilities & QuestConditions) && (!_conditionCache || _conditionCache->DiscoveryDue(now))
+            && Clock::now() < budget.Deadline)
+        {
+            Measure discovery(_diagnostics ? &_performance.Discovery : nullptr);
+            if (!_conditionCache)
+                _conditionCache.emplace();
+            _conditionCache->SetCandidates(now, QuestieBridge::FindQuestConditionCandidates(
+                sObjectMgr->GetQuestTemplates(), available));
+        }
+        bool conditionsChecked = false;
+        auto remaining = std::min<std::size_t>(_maxSubscribers, Subscribers.size());
+        // Give players the first turn next time if a slow send consumed this entire update.
+        _playersFirst = true;
+        while (remaining && messages && !Subscribers.empty() && Clock::now() < budget.Deadline)
+        {
+            _playersFirst = false;
             --remaining;
             auto const previousCursor = _cursor;
             auto const it = QuestieBridge::NextSubscriber(Subscribers, _cursor);
@@ -621,7 +683,7 @@ public:
                     std::vector<std::string> observations;
                     std::map<std::pair<uint32, uint32>, std::vector<Creature*>> observed;
                     for (Creature* creature : getVisibleCreatures())
-                        if (common.StarterEntries.contains(creature->GetEntry()))
+                        if (std::ranges::binary_search(common.StarterEntries, creature->GetEntry()))
                             observed[{creature->GetEntry(), creature->GetSpawnId()}].push_back(creature);
                     for (auto const& [identity, creatures] : observed)
                     {
@@ -687,26 +749,16 @@ public:
                     playerCaps += (playerCaps.empty() ? "" : ",") + std::string("QUESTMONEY");
                 if (capabilities & QuestConditions)
                 {
-                    Measure conditionMeasure(_diagnostics ? &_performance.Conditions : nullptr);
-                    // Shared for this tick; never reuse classification across a condition reload.
-                    if (!conditionsBuilt)
+                    if (!conditionsChecked)
                     {
-                        conditionsBuilt = true;
-                        auto available = [](uint32 id)
-                        {
-                            return sConditionMgr->GetConditionsForNotGroupedEntry(
-                                CONDITION_SOURCE_TYPE_QUEST_AVAILABLE, id);
-                        };
-                        if (!_conditionCandidates || now - _lastConditionDiscovery >= QuestieBridge::StateCheckInterval)
-                        {
-                            _conditionCandidates = QuestieBridge::FindQuestConditionCandidates(
-                                sObjectMgr->GetQuestTemplates(), available);
-                            _lastConditionDiscovery = now;
-                        }
-                        conditions = QuestieBridge::BuildQuestConditionIndex(*_conditionCandidates,
-                            available, [](uint32 id) { return sConditionMgr->GetConditionReferences(id); });
+                        Measure classification(_diagnostics ? &_performance.Classification : nullptr);
+                        conditionsChecked = true;
+                        if (_conditionCache->Refresh(available, [](uint32 id) { return sConditionMgr->GetConditionReferences(id); })
+                            && _diagnostics)
+                            ++_performance.Rebuilds;
                     }
-                    if (conditions)
+                    Measure conditionMeasure(_diagnostics ? &_performance.Conditions : nullptr);
+                    if (auto const* conditions = _conditionCache->Get())
                         QuestieBridge::AppendQuestConditions(*conditions, [player](uint32 id)
                         {
                             Quest const* quest = sObjectMgr->GetQuestTemplate(id);
@@ -763,9 +815,16 @@ public:
                 }
             }
         }
-        messages += reservedMessages;
-        DispatchSnapshots(messages);
-        ReportPerformance(now);
+        if (_diagnostics && remaining && messages && !Subscribers.empty() && Clock::now() >= budget.Deadline)
+            ++_performance.PlayerDeferrals;
+
+        if (messages && !PendingSnapshots.empty())
+            DispatchSnapshots(messages, budget.Deadline);
+
+        if (_diagnostics && messages && !PendingSnapshots.empty())
+            ++_performance.DeliveryDeferrals;
+
+        ReportPerformance(started, budget.Deadline);
     }
 
 private:
@@ -806,16 +865,22 @@ private:
             std::move(signature), _catalog->Id, ++subscriber.Sequence});
         PendingSnapshots.push_back(player->GetGUID());
         if (_diagnostics)
+        {
             ++(reuse ? _performance.Reused : _performance.Full);
+            _performance.PeakPending = std::max(_performance.PeakPending, PendingSnapshots.size());
+        }
         return true;
     }
 
-    void DispatchSnapshots(std::size_t& messages)
+    void DispatchSnapshots(std::size_t& messages, Clock::time_point deadline)
     {
         Measure measure(_diagnostics ? &_performance.Dispatch : nullptr);
-        auto const now = Clock::now();
         while (messages && !PendingSnapshots.empty())
         {
+            auto const now = Clock::now();
+            if (now >= deadline)
+                break;
+
             auto const guid = PendingSnapshots.front();
             auto const found = Subscribers.find(guid);
             if (found == Subscribers.end())
@@ -833,6 +898,8 @@ private:
             auto& pending = *subscriber.Pending;
             if (!pending.Delivery.CanContinue(now, pending.Catalog, _catalog->Id))
             {
+                if (_diagnostics && pending.Delivery.Expired(now))
+                    ++_performance.Expired;
                 CancelSnapshot(guid, subscriber);
                 subscriber.Previous.clear();
                 subscriber.ReplyRequested = true;
@@ -840,8 +907,9 @@ private:
                     ++_performance.Cancelled;
                 continue;
             }
-            auto const sent = pending.Delivery.Dispatch(messages,
-                [this, player](std::string const& message) { SendMessage(player, message); });
+            auto const sent = pending.Delivery.DispatchUntil(messages, deadline,
+                [this, player](std::string const& message) { SendMessage(player, message); },
+                [] { return Clock::now(); });
             messages -= sent;
             PendingMessages -= sent;
             if (pending.Delivery.Complete())
@@ -849,7 +917,7 @@ private:
                 subscriber.Previous = std::move(pending.Signature);
                 subscriber.KnownCatalog = std::move(pending.Catalog);
                 subscriber.SnapshotSequence = pending.Sequence;
-                subscriber.LastSend = now;
+                subscriber.LastSend = Clock::now();
                 subscriber.ReplyRequested = false;
                 subscriber.RenewalRequested = false;
                 CancelSnapshot(guid, subscriber);
@@ -857,11 +925,15 @@ private:
         }
     }
 
-    void ReportPerformance(Clock::time_point now)
+    void ReportPerformance(Clock::time_point started, Clock::time_point deadline)
     {
         if (!_diagnostics)
             return;
-        auto const elapsed = uint64(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - now).count());
+        auto const now = Clock::now();
+        if (now > deadline)
+            ++_performance.Overruns;
+
+        auto const elapsed = uint64(std::chrono::duration_cast<std::chrono::microseconds>(now - started).count());
         ++_performance.Updates.Calls;
         _performance.Updates.Microseconds += elapsed;
         _performance.Updates.Maximum = std::max(_performance.Updates.Maximum, elapsed);
@@ -885,7 +957,22 @@ private:
             _performance.Encoding.Calls, _performance.Encoding.Microseconds, _performance.Encoding.Maximum,
             _performance.Dispatch.Calls, _performance.Dispatch.Microseconds, _performance.Dispatch.Maximum,
             _performance.Visible);
+        if (_performance.Discovery.Calls || _performance.Classification.Calls)
+            LOG_INFO("module.questiebridge", "Questie bridge shared conditions (calls/total us/max us): "
+                "discovery {}/{}/{}, classification {}/{}/{}, rebuilds {}",
+                _performance.Discovery.Calls, _performance.Discovery.Microseconds, _performance.Discovery.Maximum,
+                _performance.Classification.Calls, _performance.Classification.Microseconds,
+                _performance.Classification.Maximum, _performance.Rebuilds);
+        LOG_INFO("module.questiebridge", "Questie bridge budget {} ms: overruns {}, deferred updates "
+            "(players/delivery) {}/{}, peak queued {}, expired {}; mutex waits (count/total us/max us) "
+            "update {}/{}/{}, request/logout {}/{}/{}",
+            _maxWorkTime.count(), _performance.Overruns, _performance.PlayerDeferrals, _performance.DeliveryDeferrals,
+            _performance.PeakPending, _performance.Expired, UpdateWait.Calls, UpdateWait.Microseconds, UpdateWait.Maximum,
+            RequestWait.Calls, RequestWait.Microseconds, RequestWait.Maximum);
+        UpdateWait = {};
+        RequestWait = {};
         _performance = {};
+        _performance.PeakPending = PendingSnapshots.size();
         _lastReport = now;
     }
 
@@ -900,7 +987,7 @@ private:
         bool overflow = false;
         std::map<uint32, std::vector<Creature*>> observed;
         for (Creature* creature : visibleCreatures)
-            if (common.PatrolEntries.contains(creature->GetEntry()))
+            if (std::ranges::binary_search(common.PatrolEntries, creature->GetEntry()))
                 observed[creature->GetSpawnId()].push_back(creature);
         for (auto const& [spawnId, creatures] : observed)
         {
@@ -911,7 +998,7 @@ private:
             bool const patrol = std::any_of(range.first, range.second, [&common](auto const& item)
             {
                 Creature* creature = item.second;
-                if (!creature || !common.PatrolEntries.contains(creature->GetEntry()))
+                if (!creature || !std::ranges::binary_search(common.PatrolEntries, creature->GetEntry()))
                     return false;
                 CreatureData const* data = creature->GetCreatureData();
                 return creature->GetTransport() || (data && data->movementType != IDLE_MOTION_TYPE)
@@ -977,13 +1064,13 @@ private:
     QuestieBridge::CommonStateCache _commonState;
     std::optional<QuestieBridge::SnapshotCatalog> _catalog;
     uint64 _catalogRevision = 0;
-    std::optional<std::map<uint32, bool>> _conditionCandidates;
-    Clock::time_point _lastConditionDiscovery;
+    std::optional<QuestieBridge::QuestConditionCache> _conditionCache;
     Clock::time_point _lastReport;
     ObjectGuid _cursor;
     std::chrono::milliseconds _maxWorkTime{2};
     std::size_t _maxSubscribers = 64;
     std::size_t _maxMessages = 256;
+    bool _playersFirst = false;
     bool _diagnostics = false;
     Performance _performance;
     uint32 _elapsed = 0;
@@ -1039,7 +1126,7 @@ public:
             : !compatible || ParseRequest(payload, body, ids, catalog);
         if (!valid)
             return false;
-        std::lock_guard<std::mutex> guard(SubscriberMutex);
+        auto guard = LockSubscribers(RequestWait);
         auto const now = Clock::now();
         auto const found = Subscribers.find(player->GetGUID());
         if (found != Subscribers.end() && now - found->second.LastRequest < std::chrono::seconds(2))
@@ -1087,7 +1174,7 @@ public:
 
     void OnPlayerLogout(Player* player) override
     {
-        std::lock_guard<std::mutex> guard(SubscriberMutex);
+        auto guard = LockSubscribers(RequestWait);
         auto const found = Subscribers.find(player->GetGUID());
         if (found != Subscribers.end())
             CancelSnapshot(player->GetGUID(), found->second);

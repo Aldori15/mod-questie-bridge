@@ -6,9 +6,12 @@
 #ifndef QUESTIE_BRIDGE_STATE_CACHE_H
 #define QUESTIE_BRIDGE_STATE_CACHE_H
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <iterator>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <span>
 #include <string>
@@ -31,14 +34,28 @@ auto NextSubscriber(Subscribers& subscribers, Key& cursor)
     return next;
 }
 
+using CreatureEntries = std::vector<std::uint32_t>;
+
+// AC's quest relations are multimaps ordered by creature entry. Merge their
+// keys with the sorted extras in one pass, retaining one copy per creature.
+template <typename Relations>
+CreatureEntries MergeCreatureEntries(Relations const& relations, CreatureEntries const& extras)
+{
+    CreatureEntries entries;
+    entries.reserve(relations.size() + extras.size());
+    std::ranges::merge(relations | std::views::keys, extras, std::back_inserter(entries));
+    entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
+    return entries;
+}
+
 struct CommonState
 {
     std::string Caps;
     std::vector<std::string> Rows;
     std::optional<std::vector<std::string>> ReputationRows;
     bool ReportResets = false;
-    std::set<std::uint32_t> StarterEntries = {};
-    std::set<std::uint32_t> PatrolEntries = {};
+    CreatureEntries StarterEntries = {};
+    CreatureEntries PatrolEntries = {};
     std::set<std::uint32_t> RestrictedGiverTemplates = {};
     std::optional<std::vector<std::string>> GiverTemplateRows = std::nullopt;
     std::vector<std::string> LiveRows = {};
@@ -63,14 +80,14 @@ bool IsQuestCreatureObservable(Observer const* player, Target const* creature)
 
 // The caller owns these pointers only during the current world update.
 template <typename Target, typename Observer>
-std::vector<Target*> CollectObservableQuestCreatures(Observer* player, std::set<std::uint32_t> const& entries)
+std::vector<Target*> CollectObservableQuestCreatures(Observer* player, CreatureEntries const& entries)
 {
     std::vector<Target*> creatures;
     auto const zone = player->GetZoneId();
     player->DoForAllVisibleWorldObjects([&](auto* object)
     {
         Target* creature = object->ToCreature();
-        if (!creature || !creature->GetSpawnId() || !entries.contains(creature->GetEntry())
+        if (!creature || !creature->GetSpawnId() || !std::ranges::binary_search(entries, creature->GetEntry())
             || creature->GetMap() != player->GetMap()
             || !creature->IsInWorld() || !creature->IsAlive() || creature->GetZoneId() != zone
             || !IsQuestCreatureObservable(player, creature) || creature->IsHostileTo(player))

@@ -62,14 +62,12 @@ Set an option to `0` to disable it, then run `.reload config`.
 | `QuestieBridge.QuestReputation` | Quest reputation rates and active reputation bonuses |
 | `QuestieBridge.QuestMoney` | Ordinary and maximum-level bonus money rates |
 
-Work runs in rotating batches every 100ms. `MaxWorkTimeMs` defaults to `2` (checked between players),
-`MaxSubscribersPerUpdate` to `64`, and `MaxMessagesPerUpdate` to `256`. Shared rebuilds and individual
-checks can exceed the cooperative time budget. Delivery bounds queued snapshots and reserves capacity
-for heartbeats and patrols. Unfinished snapshots are discarded after four seconds.
-Overload can delay updates or restore static fallback.
-`PerformanceLogging = 1` writes aggregate timings and traffic once per minute to `module.questiebridge`.
-Timings are calls/total microseconds/maximum microseconds; byte counts cover state and patrol payloads.
-Phase timings overlap; use `updates` for total bridge time.
+Every 100 ms the bridge targets 2 ms of work, up to 64 subscribers and 256 messages.
+Long operations can exceed the target. Unfinished snapshots resume in order and expire after four seconds.
+
+For one-minute summaries, set `QuestieBridge.PerformanceLogging = 1` and run `.reload config`.
+Timings show calls, total µs and peak µs. Use `updates` for overall time because phases overlap.
+Watch for repeated overruns or expired snapshots. Set logging back to `0` when done.
 
 ## Checking the connection
 
@@ -121,13 +119,12 @@ Include `/qserver` output when [reporting an issue](https://github.com/Aldori15/
 
 ## Experimental quest conditions
 
-Reports player-specific restrictions for rewarded quest (8), level (27), and quest state (47)
-conditions, including complete AND/OR expressions, safe references, and predicate negation.
-Restrictions only hide available starters; accepted quests, objectives, and turn-ins are unaffected.
-Unsupported expressions or missing, expired, incomplete, or oversized data keep Questie's normal fallback.
+Set `QuestieBridge.QuestConditions = 1` and run `.reload config` to hide quest starters blocked by
+supported rewarded quest (8), level (27) or quest state (47) rules. Accepted quests are unaffected.
+This defaults to off.
 
-**Disabled by default pending public-server performance validation.** To opt in, set
-`QuestieBridge.QuestConditions = 1` and run `.reload config`.
+Known rules are checked with player state. Newly conditioned quests are discovered about every
+10 seconds. Run `.reload config` after a conditions reload to force a fresh scan.
 
 ## Protocol
 

@@ -75,6 +75,7 @@ Watch for repeated overruns or expired snapshots. Set logging back to `0` when d
 | Command | Shows |
 | --- | --- |
 | `/qserver` | Connection, versions, live state, and catalog reuse counts |
+| `/qserver versions` | Compare server and quest data source revisions. Forks can differ. |
 | `/qserver levels` | Number of minimum level overrides. Use `/qserver quest <ID>` for one quest. |
 | `/qserver quest <quest ID>` | Disable status, local completion, live quest status, reward history and reset progress |
 | `/qserver conditions` | Player-specific condition restrictions, when enabled |

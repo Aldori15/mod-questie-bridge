@@ -23,6 +23,7 @@
 #include "ScriptMgr.h"
 #include "StringFormat.h"
 #include "WorldPacket.h"
+#include "World.h"
 #include "WorldState.h"
 #include "QuestieBridgeKaluak.h"
 #include "QuestieBridgeICC.h"
@@ -313,10 +314,12 @@ void SendInfo(Player* player, std::string const& token, char const* status)
         || revision.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-")
             != std::string::npos)
         revision = "unknown";
-    // INFO has its own fixed envelope so an incompatible state protocol can still
-    // report the expected version. It never carries or renews quest availability.
-    Send(player, "INFO~1~" + token + '~' + std::to_string(ProtocolVersion) + '~' + ModuleVersion
-        + '~' + revision + '~' + status);
+    // Preserve the original INFO envelope for mismatched and disabled clients.
+    std::string info = "INFO~1~" + token + '~' + std::to_string(ProtocolVersion) + '~' + ModuleVersion
+        + '~' + revision + '~' + status;
+    if (std::string_view(status) == "READY")
+        info += QuestieBridge::BuildInfoDetails(GitRevision::GetDate(), sWorld->GetDBVersion());
+    Send(player, info);
 }
 
 void SendQuestStatus(Player* player, std::string const& token, QuestieBridge::QuestQuery query)

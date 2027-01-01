@@ -18,6 +18,21 @@
 namespace QuestieBridge
 {
 constexpr std::uint32_t ProtocolVersion = 23;
+// Optional INFO fields are plain chat text. Never send control characters,
+// WoW markup, or protocol separators from a custom world database label.
+inline std::string BuildInfoDetails(std::string_view date, std::string_view database)
+{
+    date = date.substr(0, 10);
+    if (date.size() != 10 || date[4] != '-' || date[7] != '-' || date == "1970-01-01"
+        || date.find_first_not_of("0123456789-") != std::string_view::npos)
+        date = "unknown";
+    if (database.empty() || database.size() > 64
+        || database.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ._+-()/:")
+            != std::string_view::npos)
+        database = "unknown";
+    return "~" + std::string(date) + '~' + std::string(database);
+}
+
 // One-shot diagnostics use their own request number, independent of snapshot ACKs.
 struct QuestQuery
 {

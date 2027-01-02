@@ -7,6 +7,7 @@
 #define QUESTIE_BRIDGE_MONEY_H
 
 #include "World.h"
+#include "WorldConfig.h"
 
 #include <bit>
 #include <cmath>
@@ -21,8 +22,8 @@ static_assert(sizeof(float) == sizeof(uint32) && std::numeric_limits<float>::is_
 
 inline bool AppendQuestMoney(std::vector<std::string>& rows)
 {
-    float const normal = sWorld->getRate(RATE_REWARD_QUEST_MONEY);
-    float const bonus = sWorld->getRate(RATE_REWARD_BONUS_MONEY);
+    float const normal = sWorld->getFloatConfig(RATE_REWARD_QUEST_MONEY);
+    float const bonus = sWorld->getFloatConfig(RATE_REWARD_BONUS_MONEY);
     uint32 const maxLevel = sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL);
     if (!std::isfinite(normal) || normal < 0.0f || normal > QuestMoneyMaxMultiplier
         || !std::isfinite(bonus) || bonus < 0.0f || bonus > QuestMoneyMaxMultiplier

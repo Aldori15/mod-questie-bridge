@@ -8,8 +8,9 @@
 # Calendar detection/manual options remain the fallback; no settings are overwritten.
 QuestieBridge.Enabled = 1
 
-# Cooperative player-work budget per 100ms update, checked between players (1-10ms).
-# One shared rebuild or individual player check can exceed this budget.
+# Cooperative budget per 100ms update (1-10ms), including lock wait, shared work and delivery.
+# Checked between players and every eight snapshot messages. A rebuild, player check,
+# complete patrol batch or in-flight send can finish past the deadline.
 QuestieBridge.MaxWorkTimeMs = 2
 
 # Maximum subscribers visited per update, in rotating order (1-1024).
@@ -19,7 +20,8 @@ QuestieBridge.MaxSubscribersPerUpdate = 64
 # Queued snapshots expire safely if delivery cannot finish promptly.
 QuestieBridge.MaxMessagesPerUpdate = 256
 
-# Aggregate timing and traffic logs once per minute; disabled by default.
+# Once per minute while active, log aggregate timing, traffic, budget deferrals,
+# snapshot expiry and subscriber mutex waits. Disabled by default.
 QuestieBridge.PerformanceLogging = 0
 
 # All valid game events and holiday main stages, with separate live activity updates.
@@ -53,8 +55,11 @@ QuestieBridge.Questgivers = 1
 QuestieBridge.QuestgiverTemplates = 1
 
 # Experimental player-specific quest restrictions. Opt-in; disabled by default.
-# Validate public-server performance before enabling.
 QuestieBridge.QuestConditions = 0
+
+# Opt in on cores with a module overriding OnPlayerGetQuestMinLevel.
+# Check quest templates in batches per subscriber and send only changed minimums.
+QuestieBridge.QuestMinLevels = 0
 
 # Report Wintergrasp control/battle state and scripted attacker/defender quest gates.
 # Includes the eight attacking variants that inherit a defending pool selection.

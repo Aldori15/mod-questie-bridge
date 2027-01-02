@@ -7,6 +7,7 @@
 #define QUESTIE_BRIDGE_PROTOCOL_H
 
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -16,7 +17,66 @@
 
 namespace QuestieBridge
 {
-constexpr std::uint32_t ProtocolVersion = 22;
+constexpr std::uint32_t ProtocolVersion = 23;
+// Optional INFO fields are plain chat text. Never send control characters,
+// WoW markup, or protocol separators from a custom world database label.
+inline std::string BuildInfoDetails(std::string_view date, std::string_view database)
+{
+    date = date.substr(0, 10);
+    if (date.size() != 10 || date[4] != '-' || date[7] != '-' || date == "1970-01-01"
+        || date.find_first_not_of("0123456789-") != std::string_view::npos)
+        date = "unknown";
+    if (database.empty() || database.size() > 64
+        || database.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ._+-()/:")
+            != std::string_view::npos)
+        database = "unknown";
+    return "~" + std::string(date) + '~' + std::string(database);
+}
+
+// One-shot diagnostics use their own request number, independent of snapshot ACKs.
+struct QuestQuery
+{
+    std::uint32_t Request;
+    std::uint32_t QuestId;
+};
+
+inline std::optional<QuestQuery> ParseQuestQuery(std::string_view body)
+{
+    auto const separator = body.find('~');
+    if (separator == std::string_view::npos)
+        return std::nullopt;
+    auto parse = [](std::string_view field, std::uint32_t& value)
+    {
+        if (field.empty() || field.front() == '0')
+            return false;
+        auto const end = field.data() + field.size();
+        auto const result = std::from_chars(field.data(), end, value);
+        return result.ec == std::errc() && result.ptr == end;
+    };
+    QuestQuery query{};
+    if (!parse(body.substr(0, separator), query.Request) || !parse(body.substr(separator + 1), query.QuestId))
+        return std::nullopt;
+    return query;
+}
+
+template <typename Player, typename Quest>
+std::string QuestResetState(Player* player, Quest const* quest)
+{
+    // Match RewardQuest's ordering. SatisfyQuestDay also checks the daily
+    // limit for ordinary quests, so only use it for the separate DF list.
+    if (quest->IsDFQuest())
+        return player->SatisfyQuestDay(quest, false) ? "D0" : "D1";
+    if (quest->IsDaily())
+        return player->IsDailyQuestDone(quest->GetQuestId()) ? "D1" : "D0";
+    if (quest->IsWeekly())
+        return player->SatisfyQuestWeek(quest, false) ? "W0" : "W1";
+    if (quest->IsMonthly())
+        return player->SatisfyQuestMonth(quest, false) ? "M0" : "M1";
+    if (quest->IsSeasonal())
+        return player->SatisfyQuestSeasonal(quest, false) ? "S0" : "S1";
+    return quest->IsRepeatable() ? "R" : "N";
+}
+
 using CapabilityMask = std::array<std::uint32_t, 4>;
 
 struct WireCapability
@@ -26,12 +86,13 @@ struct WireCapability
 };
 
 // Permanent wire assignments; these are not configuration flags.
-constexpr std::array<WireCapability, 19> WireCapabilities = {{
+constexpr std::array<WireCapability, 20> WireCapabilities = {{
     {"EVENTS", 0}, {"VALUES", 1}, {"SCOURGE", 2}, {"QUELDANAS", 3},
     {"KALUAK", 4}, {"HEARTBEAT", 5}, {"QUESTPOOLS", 6}, {"WINTERGRASP", 7},
     {"ICC", 8}, {"RESETS", 9}, {"PHASES", 10}, {"PATROLS", 11},
     {"QUESTXP", 12}, {"QUESTREP", 13}, {"QUESTMONEY", 14},
-    {"QUESTDISABLES", 15}, {"QUESTGIVERS", 16}, {"QUESTGIVERTEMPLATES", 17}, {"QUESTCONDITIONS", 18}
+    {"QUESTDISABLES", 15}, {"QUESTGIVERS", 16}, {"QUESTGIVERTEMPLATES", 17}, {"QUESTCONDITIONS", 18},
+    {"QUESTMINLEVELS", 19}
 }};
 
 inline std::string EncodeCapabilityMask(CapabilityMask const& words)
